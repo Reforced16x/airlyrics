@@ -84,7 +84,7 @@ public class LyricsFetcher {
     private static volatile String lastRequestedArtist = "";
     private static volatile long lastRequestedDurationMs = 0L;
 
-    private static final ExecutorService FETCH_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+    private static final ExecutorService FETCH_EXECUTOR = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "AirLyrics-Fetcher");
         t.setDaemon(true);
         return t;
@@ -111,6 +111,9 @@ public class LyricsFetcher {
         "(?i)\\s+[-\u2013\u2014]\\s+(?:remaster(?:ed)?|official|music|video|audio|lyrics?|visuali[sz]er|live|mono|stereo|version|radio|edit(?:ed)?|deluxe|bonus|explicit|clean|hd|hq|4k|mv|anniversary|edition|\\d{4})(?:[\\s,&/-]+(?:remaster(?:ed)?|official|music|video|audio|lyrics?|visuali[sz]er|live|mono|stereo|version|radio|edit(?:ed)?|deluxe|bonus|explicit|clean|hd|hq|4k|mv|anniversary|edition|\\d{4}))*$"
     );
     private static final Pattern PARENS_PATTERN = Pattern.compile("\\s*[\\(\\[\\{][^\\)\\]\\}]*[\\)\\]\\}]");
+    private static final Pattern TRAILING_NOISE = Pattern.compile(
+        "(?i)(?:\\s+(?:official\\s+(?:music\\s+)?(?:video|audio|lyric(?:s)?\\s*video|visualizer)|lyric(?:s)?\\s*video|lyrics?|audio|music\\s+video|visualizer|hd|hq|4k|mv|remaster(?:ed)?|explicit|clean|full\\s+song))+$"
+    );
     private static final Pattern FEAT_PATTERN = Pattern.compile("(?i)\\s+(?:feat\\.|ft\\.|featuring|with)\\b.*$");
     private static final Pattern CREDIT_LINE = Pattern.compile("^(?i)(?:作[词曲]|編?[词曲]|lyrics?|lyricist|composed|produced|arranged)(?:\\s+by)?\\s*[:：].*$");
     private static final Pattern PROFANITY = Pattern.compile("(?i)fuck|shit|bitch|nigg|pussy|cunt|whore");
@@ -237,7 +240,7 @@ public class LyricsFetcher {
             // 1. lrc.red (curated studio word-level YAML)
             for (QueryCandidate cand : candidates) {
                 if (gen != FETCH_GEN.get()) return;
-                FetchResult res = fetchFromLrcRed(cand.track, cand.artist, durationSec, wantClean);
+                FetchResult res = fetchFromLrcRed(gen, cand.track, cand.artist, durationSec, wantClean);
                 if (res != null && !res.lines.isEmpty()) {
                     int rank = rankResult(res, cand, wantClean, 2);
                     if (rank > bestRank) {
@@ -252,7 +255,7 @@ public class LyricsFetcher {
 
             // 2. lrclib.net (duration-scored LRC / enhanced LRC / lyricsfile)
             if (bestRank < 12 && gen == FETCH_GEN.get()) {
-                FetchResult res = fetchFromLrcLib(candidates, rawTitle, rawArtist, durationSec, wantClean);
+                FetchResult res = fetchFromLrcLib(gen, candidates, rawTitle, rawArtist, durationSec, wantClean);
                 if (res != null && !res.lines.isEmpty()) {
                     int rank = rankResult(res, candidates.get(0), wantClean, 1);
                     if (rank > bestRank) {
@@ -262,11 +265,13 @@ public class LyricsFetcher {
                 }
             }
 
-            // 3. KuGou (KRC word-by-word encrypted format)
-            if (bestRank < 12 && gen == FETCH_GEN.get()) {
+            // 3. KuGou (KRC word-by-word encrypted format) — only if no synced lyrics yet
+            if ((best == null || !best.synced) && gen == FETCH_GEN.get()) {
+                int kuTried = 0;
                 for (QueryCandidate cand : candidates) {
-                    if (gen != FETCH_GEN.get()) return;
-                    FetchResult res = fetchFromKuGou(cand.track, cand.artist, durationMs);
+                    if (gen != FETCH_GEN.get() || kuTried >= 2) break;
+                    kuTried++;
+                    FetchResult res = fetchFromKuGou(gen, cand.track, cand.artist, durationMs);
                     if (res != null && !res.lines.isEmpty()) {
                         int rank = rankResult(res, cand, wantClean, 1);
                         if (rank > bestRank) {
@@ -280,9 +285,11 @@ public class LyricsFetcher {
 
             // 4. NetEase fallback
             if (best == null && gen == FETCH_GEN.get()) {
+                int neTried = 0;
                 for (QueryCandidate cand : candidates) {
-                    if (gen != FETCH_GEN.get()) return;
-                    FetchResult res = fetchFromNetEase(cand.track, cand.artist, durationMs);
+                    if (gen != FETCH_GEN.get() || neTried >= 2) break;
+                    neTried++;
+                    FetchResult res = fetchFromNetEase(gen, cand.track, cand.artist, durationMs);
                     if (res != null && !res.lines.isEmpty()) {
                         int rank = rankResult(res, cand, wantClean, 0);
                         if (rank > bestRank) {
@@ -422,13 +429,14 @@ public class LyricsFetcher {
     // Provider 1: lrc.red (.lyricsfile.yaml word-level sync)
     // -------------------------------------------------------------------------
 
-    private static FetchResult fetchFromLrcRed(String cleanTitle, String cleanArtist, double durationSec, boolean wantClean) {
+    private static FetchResult fetchFromLrcRed(int gen, String cleanTitle, String cleanArtist, double durationSec, boolean wantClean) {
         try {
+            if (gen != FETCH_GEN.get()) return null;
             String query = (cleanArtist + " " + cleanTitle).trim();
             if (query.isEmpty()) {
                 return null;
             }
-            String searchJson = httpGet("https://lrc.red/search.json?q=" + encode(query), 4500);
+            String searchJson = httpGet("https://lrc.red/search.json?q=" + encode(query), 3500);
             if (searchJson == null) {
                 return null;
             }
@@ -459,7 +467,14 @@ public class LyricsFetcher {
                 if (normHit.isEmpty() || normTarget.isEmpty()) {
                     continue;
                 }
-                if (!normHit.contains(normTarget) && !normTarget.contains(normHit)) {
+                String hitArtist = normalizeAlphaNum(cleanArtist(getString(hit, "artist")));
+                boolean artistMatched = !normArtist.isEmpty() && !hitArtist.isEmpty()
+                        && (hitArtist.contains(normArtist) || normArtist.contains(hitArtist));
+                boolean exactTitle = normHit.equals(normTarget);
+                boolean subTitle = !exactTitle && (normHit.contains(normTarget) || normTarget.contains(normHit));
+                if (!exactTitle && (!subTitle || (!artistMatched
+                        && Math.min(normHit.length(), normTarget.length()) * 100
+                        < Math.max(normHit.length(), normTarget.length()) * 55))) {
                     continue;
                 }
 
@@ -468,23 +483,22 @@ public class LyricsFetcher {
                     hitDur /= 1000.0;
                 }
                 double durDiff = 0.0;
+                double maxDurDiff = artistMatched ? 45.0 : 20.0;
                 if (durationSec > 0.0 && hitDur > 0.0) {
                     durDiff = Math.abs(durationSec - hitDur);
-                    if (durDiff > 8.0) {
+                    if (durDiff > maxDurDiff) {
                         continue;
                     }
                 }
 
-                String hitArtist = normalizeAlphaNum(cleanArtist(getString(hit, "artist")));
-                int score = normHit.equals(normTarget) ? 240 : 120;
-                if (!normArtist.isEmpty() && !hitArtist.isEmpty()
-                        && (hitArtist.contains(normArtist) || normArtist.contains(hitArtist))) {
-                    score += 320;
+                int score = exactTitle ? 260 : 120;
+                if (artistMatched) {
+                    score += 400;
                 }
                 if (CLEAN_TITLE.matcher(hitTitleRaw).find() == wantClean) {
                     score += 90;
                 }
-                score -= (int) (durDiff * 20.0);
+                score -= (int) Math.min(180.0, durDiff * 8.0);
                 rankedHits.add(new ScoredHit(isrc, score));
             }
 
@@ -502,7 +516,8 @@ public class LyricsFetcher {
             int bestResRank = -1;
             int limit = Math.min(3, rankedHits.size());
             for (int i = 0; i < limit; i++) {
-                String yaml = httpGet("https://lrc.red/s/" + rankedHits.get(i).isrc + ".lyricsfile.yaml", 4500);
+                if (gen != FETCH_GEN.get()) return null;
+                String yaml = httpGet("https://lrc.red/s/" + rankedHits.get(i).isrc + ".lyricsfile.yaml", 3500);
                 if (yaml == null || yaml.isEmpty()) {
                     continue;
                 }
@@ -529,11 +544,14 @@ public class LyricsFetcher {
         List<LyricLine> lines = new ArrayList<LyricLine>();
         boolean inLines = false;
         boolean inWords = false;
+        int lineListIndent = -1;
+        int wordsKeyIndent = -1;
 
         String lineText = null;
         long lineStart = -1L;
         long lineEnd = -1L;
         List<LyricWord> curWords = new ArrayList<LyricWord>();
+        List<Long> curWordRawEnds = new ArrayList<Long>();
 
         String wordText = null;
         long wordStart = -1L;
@@ -559,21 +577,29 @@ public class LyricsFetcher {
                 break;
             }
 
-            if (inWords && indent <= 2) {
-                flushYamlWord(curWords, wordText, wordStart, wordEnd);
+            if (inWords && ((lineListIndent >= 0 && indent <= lineListIndent)
+                    || (wordsKeyIndent >= 0 && indent < wordsKeyIndent)
+                    || (wordsKeyIndent >= 0 && indent == wordsKeyIndent && !trimmed.startsWith("-")))) {
+                flushYamlWord(curWords, curWordRawEnds, wordText, wordStart, wordEnd);
                 wordText = null;
                 wordStart = -1L;
                 wordEnd = -1L;
                 inWords = false;
+                wordsKeyIndent = -1;
             }
 
-            if (indent <= 2 && trimmed.startsWith("- ")) {
-                flushYamlLine(lines, lineText, lineStart, lineEnd, curWords);
+            if (!inWords && trimmed.startsWith("- ") && (lineListIndent < 0 || indent == lineListIndent)) {
+                if (lineListIndent < 0) {
+                    lineListIndent = indent;
+                }
+                flushYamlLine(lines, lineText, lineStart, lineEnd, curWords, curWordRawEnds);
                 lineText = null;
                 lineStart = -1L;
                 lineEnd = -1L;
                 curWords = new ArrayList<LyricWord>();
+                curWordRawEnds = new ArrayList<Long>();
                 inWords = false;
+                wordsKeyIndent = -1;
                 String afterDash = trimmed.substring(2).trim();
                 if (afterDash.startsWith("text:")) {
                     lineText = unquoteYaml(afterDash.substring(5).trim());
@@ -585,14 +611,15 @@ public class LyricsFetcher {
                 continue;
             }
 
-            if (trimmed.equals("words:")) {
+            if (!inWords && trimmed.equals("words:")) {
                 inWords = true;
+                wordsKeyIndent = indent;
                 continue;
             }
 
             if (inWords) {
                 if (trimmed.startsWith("- ")) {
-                    flushYamlWord(curWords, wordText, wordStart, wordEnd);
+                    flushYamlWord(curWords, curWordRawEnds, wordText, wordStart, wordEnd);
                     wordText = null;
                     wordStart = -1L;
                     wordEnd = -1L;
@@ -617,20 +644,22 @@ public class LyricsFetcher {
         }
 
         if (inWords) {
-            flushYamlWord(curWords, wordText, wordStart, wordEnd);
+            flushYamlWord(curWords, curWordRawEnds, wordText, wordStart, wordEnd);
         }
-        flushYamlLine(lines, lineText, lineStart, lineEnd, curWords);
+        flushYamlLine(lines, lineText, lineStart, lineEnd, curWords, curWordRawEnds);
         return lines;
     }
 
-    private static void flushYamlWord(List<LyricWord> words, String text, long start, long end) {
+    private static void flushYamlWord(List<LyricWord> words, List<Long> rawEnds, String text, long start, long end) {
         if (text != null && !text.trim().isEmpty() && start >= 0L) {
-            long effectiveEnd = end > start ? end : start + 250L;
-            words.add(new LyricWord(start, effectiveEnd, text.trim()));
+            long explicitEnd = end > start ? end : -1L;
+            words.add(new LyricWord(start, explicitEnd > start ? explicitEnd : start + 250L, text.trim()));
+            rawEnds.add(explicitEnd);
         }
     }
 
-    private static void flushYamlLine(List<LyricLine> lines, String text, long start, long end, List<LyricWord> words) {
+    private static void flushYamlLine(List<LyricLine> lines, String text, long start, long end,
+                                      List<LyricWord> words, List<Long> rawEnds) {
         String clean = text != null ? text.trim() : "";
         if (clean.isEmpty() && !words.isEmpty()) {
             StringBuilder sb = new StringBuilder();
@@ -644,6 +673,16 @@ public class LyricsFetcher {
         }
         if (!clean.isEmpty() && start >= 0L) {
             long effectiveEnd = end > start ? end : start + 3000L;
+            if (words != null && !words.isEmpty() && rawEnds != null) {
+                for (int i = 0; i < words.size(); i++) {
+                    LyricWord w = words.get(i);
+                    long rawEnd = i < rawEnds.size() ? rawEnds.get(i) : -1L;
+                    if (rawEnd <= w.timeMs) {
+                        long nextTime = (i + 1 < words.size()) ? words.get(i + 1).timeMs : effectiveEnd;
+                        w.endTimeMs = Math.max(w.timeMs + 40L, nextTime);
+                    }
+                }
+            }
             LyricLine line = new LyricLine(start, effectiveEnd, clean, words);
             line.hasWordTimings = words != null && !words.isEmpty();
             lines.add(line);
@@ -662,7 +701,7 @@ public class LyricsFetcher {
     // Provider 2: lrclib.net (duration-scored + enhanced word-tag support)
     // -------------------------------------------------------------------------
 
-    private static FetchResult fetchFromLrcLib(List<QueryCandidate> candidates, String rawTitle, String rawArtist,
+    private static FetchResult fetchFromLrcLib(int gen, List<QueryCandidate> candidates, String rawTitle, String rawArtist,
                                                double durationSec, boolean wantClean) {
         Set<String> urls = new LinkedHashSet<String>();
         for (QueryCandidate cand : candidates) {
@@ -695,9 +734,14 @@ public class LyricsFetcher {
         String bestPlain = null;
         int bestPlainScore = Integer.MIN_VALUE;
 
+        int urlCount = 0;
         for (String url : urls) {
+            if (gen != FETCH_GEN.get() || urlCount >= 10) {
+                break;
+            }
+            urlCount++;
             try {
-                String body = httpGet(url, 4500);
+                String body = httpGet(url, 3500);
                 if (body == null || body.trim().isEmpty()) {
                     continue;
                 }
@@ -714,43 +758,53 @@ public class LyricsFetcher {
                         continue;
                     }
 
-                    double candDur = getDouble(obj, "duration", -1.0);
-                    double durDiff = 0.0;
-                    if (durationSec > 0.0 && candDur > 0.0) {
-                        durDiff = Math.abs(durationSec - candDur);
-                        if (durDiff > 8.0) {
-                            continue;
-                        }
-                    }
-
                     String rawCandTrack = getString(obj, "trackName");
                     String candTrack = normalizeAlphaNum(cleanTitle(rawCandTrack));
                     String candArtist = normalizeAlphaNum(cleanArtist(getString(obj, "artistName")));
 
                     int baseScore = 0;
+                    boolean artistMatched = false;
                     if (!candArtist.isEmpty()) {
                         for (String normTargetArtist : targetArtists) {
                             if (candArtist.contains(normTargetArtist) || normTargetArtist.contains(candArtist)) {
-                                baseScore += 320;
+                                artistMatched = true;
+                                baseScore += 400;
                                 break;
                             }
                         }
                     }
+                    int titleBonus = 0;
                     if (!candTrack.isEmpty()) {
-                        int titleBonus = 0;
                         for (String normTargetTitle : targetTitles) {
                             if (candTrack.equals(normTargetTitle)) {
-                                titleBonus = Math.max(titleBonus, 200);
+                                titleBonus = Math.max(titleBonus, 260);
                             } else if (candTrack.contains(normTargetTitle) || normTargetTitle.contains(candTrack)) {
-                                titleBonus = Math.max(titleBonus, 90);
+                                if (artistMatched || Math.min(candTrack.length(), normTargetTitle.length()) * 100
+                                        >= Math.max(candTrack.length(), normTargetTitle.length()) * 55) {
+                                    titleBonus = Math.max(titleBonus, 100);
+                                }
                             }
                         }
-                        baseScore += titleBonus;
                     }
+                    if (titleBonus == 0) {
+                        continue;
+                    }
+
+                    double candDur = getDouble(obj, "duration", -1.0);
+                    double durDiff = 0.0;
+                    double maxDurDiff = artistMatched ? 45.0 : 20.0;
+                    if (durationSec > 0.0 && candDur > 0.0) {
+                        durDiff = Math.abs(durationSec - candDur);
+                        if (durDiff > maxDurDiff) {
+                            continue;
+                        }
+                    }
+
+                    baseScore += titleBonus;
                     if (CLEAN_TITLE.matcher(rawCandTrack).find() == wantClean) {
                         baseScore += 80;
                     }
-                    baseScore -= (int) (durDiff * 20.0);
+                    baseScore -= (int) Math.min(180.0, durDiff * 8.0);
 
                     String yaml = getString(obj, "lyricsfile");
                     if (!yaml.isEmpty()) {
@@ -783,7 +837,7 @@ public class LyricsFetcher {
                     }
                 }
 
-                if (bestYamlScore >= 2900 || bestSyncedScore >= 2400) {
+                if (bestYamlScore >= 3050 || bestSyncedScore >= 2500 || bestSyncedScore >= 580) {
                     break;
                 }
             } catch (Throwable ignored) {
@@ -815,8 +869,9 @@ public class LyricsFetcher {
     // Provider 3: KuGou (KRC decrypted word-by-word format)
     // -------------------------------------------------------------------------
 
-    private static FetchResult fetchFromKuGou(String cleanTitle, String cleanArtist, long durationMs) {
+    private static FetchResult fetchFromKuGou(int gen, String cleanTitle, String cleanArtist, long durationMs) {
         try {
+            if (gen != FETCH_GEN.get()) return null;
             String keyword = (cleanArtist + " " + cleanTitle).trim();
             if (keyword.isEmpty()) {
                 return null;
@@ -825,8 +880,8 @@ public class LyricsFetcher {
             if (durationMs > 0L) {
                 url += "&duration=" + durationMs;
             }
-            String body = httpGet(url, 4500);
-            if (body == null) {
+            String body = httpGet(url, 2500);
+            if (body == null || gen != FETCH_GEN.get()) {
                 return null;
             }
             JsonObject root = JSON_PARSER.parse(body).getAsJsonObject();
@@ -838,8 +893,10 @@ public class LyricsFetcher {
                 return null;
             }
 
+            String normTarget = normalizeAlphaNum(cleanTitle);
+            String normArtist = normalizeAlphaNum(cleanArtist);
             JsonObject chosen = null;
-            long bestDiff = Long.MAX_VALUE;
+            long bestScore = Long.MIN_VALUE;
             for (JsonElement el : candidates) {
                 if (!el.isJsonObject()) {
                     continue;
@@ -850,16 +907,25 @@ public class LyricsFetcher {
                 if (id.isEmpty() || key.isEmpty()) {
                     continue;
                 }
+                String candSong = normalizeAlphaNum(cleanTitle(getString(cand, "song")));
+                if (!normTarget.isEmpty() && !candSong.isEmpty()
+                        && !candSong.contains(normTarget) && !normTarget.contains(candSong)) {
+                    continue;
+                }
                 long candDur = cand.has("duration") && !cand.get("duration").isJsonNull() ? cand.get("duration").getAsLong() : 0L;
                 long diff = 0L;
                 if (durationMs > 0L && candDur > 0L) {
                     diff = Math.abs(durationMs - candDur);
-                    if (diff > 8000L) {
+                    if (diff > 30000L) {
                         continue;
                     }
                 }
-                if (diff < bestDiff) {
-                    bestDiff = diff;
+                String singer = normalizeAlphaNum(cleanArtist(getString(cand, "singer")));
+                boolean artistMatched = !normArtist.isEmpty() && !singer.isEmpty()
+                        && (singer.contains(normArtist) || normArtist.contains(singer));
+                long score = (artistMatched ? 100000L : 0L) - diff;
+                if (score > bestScore) {
+                    bestScore = score;
                     chosen = cand;
                 }
             }
@@ -872,7 +938,8 @@ public class LyricsFetcher {
                     + encode(getString(chosen, "id"))
                     + "&accesskey=" + encode(getString(chosen, "accesskey"))
                     + "&fmt=krc&charset=utf8";
-            String dlJson = httpGet(dlUrl, 4500);
+            if (gen != FETCH_GEN.get()) return null;
+            String dlJson = httpGet(dlUrl, 2500);
             if (dlJson == null) {
                 return null;
             }
@@ -959,14 +1026,15 @@ public class LyricsFetcher {
     // Provider 4: NetEase fallback
     // -------------------------------------------------------------------------
 
-    private static FetchResult fetchFromNetEase(String cleanTitle, String cleanArtist, long durationMs) {
+    private static FetchResult fetchFromNetEase(int gen, String cleanTitle, String cleanArtist, long durationMs) {
         try {
+            if (gen != FETCH_GEN.get()) return null;
             String query = (cleanTitle + " " + cleanArtist).trim();
             if (query.isEmpty()) {
                 return null;
             }
-            String searchJson = httpGet("https://music.163.com/api/search/get?type=1&limit=5&s=" + encode(query), 4500);
-            if (searchJson == null) {
+            String searchJson = httpGet("https://music.163.com/api/search/get?type=1&limit=5&s=" + encode(query), 2500);
+            if (searchJson == null || gen != FETCH_GEN.get()) {
                 return null;
             }
             JsonObject root = JSON_PARSER.parse(searchJson).getAsJsonObject();
@@ -978,8 +1046,10 @@ public class LyricsFetcher {
                 return null;
             }
             JsonArray songs = result.getAsJsonArray("songs");
+            String normTarget = normalizeAlphaNum(cleanTitle);
+            String normArtist = normalizeAlphaNum(cleanArtist);
             long bestSongId = -1L;
-            long bestDiff = Long.MAX_VALUE;
+            long bestScore = Long.MIN_VALUE;
             for (JsonElement el : songs) {
                 if (!el.isJsonObject()) {
                     continue;
@@ -990,15 +1060,32 @@ public class LyricsFetcher {
                 if (id <= 0L) {
                     continue;
                 }
+                String songName = normalizeAlphaNum(cleanTitle(getString(song, "name")));
+                if (!normTarget.isEmpty() && !songName.isEmpty()
+                        && !songName.contains(normTarget) && !normTarget.contains(songName)) {
+                    continue;
+                }
                 long diff = 0L;
                 if (durationMs > 0L && dur > 0L) {
                     diff = Math.abs(durationMs - dur);
-                    if (diff > 8000L) {
+                    if (diff > 30000L) {
                         continue;
                     }
                 }
-                if (diff < bestDiff) {
-                    bestDiff = diff;
+                boolean artistMatched = false;
+                if (!normArtist.isEmpty() && song.has("artists") && song.get("artists").isJsonArray()) {
+                    for (JsonElement aEl : song.getAsJsonArray("artists")) {
+                        if (!aEl.isJsonObject()) continue;
+                        String aName = normalizeAlphaNum(cleanArtist(getString(aEl.getAsJsonObject(), "name")));
+                        if (!aName.isEmpty() && (aName.contains(normArtist) || normArtist.contains(aName))) {
+                            artistMatched = true;
+                            break;
+                        }
+                    }
+                }
+                long score = (artistMatched ? 100000L : 0L) - diff;
+                if (score > bestScore) {
+                    bestScore = score;
                     bestSongId = id;
                 }
             }
@@ -1006,7 +1093,8 @@ public class LyricsFetcher {
                 return null;
             }
 
-            String lrcJson = httpGet("https://music.163.com/api/song/lyric?os=pc&id=" + bestSongId + "&lv=-1&kv=-1&tv=-1", 4500);
+            if (gen != FETCH_GEN.get()) return null;
+            String lrcJson = httpGet("https://music.163.com/api/song/lyric?os=pc&id=" + bestSongId + "&lv=-1&kv=-1&tv=-1", 2500);
             if (lrcJson == null) {
                 return null;
             }
@@ -1392,7 +1480,9 @@ public class LyricsFetcher {
         String s = BRACKETED_NOISE.matcher(title).replaceAll("");
         s = PARENS_PATTERN.matcher(s).replaceAll("");
         s = FEAT_PATTERN.matcher(s).replaceAll("");
+        s = TRAILING_NOISE.matcher(s).replaceAll("");
         s = DASHED_NOISE.matcher(s).replaceAll("");
+        s = TRAILING_NOISE.matcher(s).replaceAll("");
         return s.replaceAll("\\s+", " ").trim();
     }
 
@@ -1402,7 +1492,9 @@ public class LyricsFetcher {
         }
         String s = BRACKETED_NOISE.matcher(title).replaceAll("");
         s = FEAT_PATTERN.matcher(s).replaceAll("");
+        s = TRAILING_NOISE.matcher(s).replaceAll("");
         s = DASHED_NOISE.matcher(s).replaceAll("");
+        s = TRAILING_NOISE.matcher(s).replaceAll("");
         return s.replaceAll("\\s+", " ").trim();
     }
 
@@ -1412,6 +1504,7 @@ public class LyricsFetcher {
         }
         String s = TOPIC_SUFFIX.matcher(artist.trim()).replaceAll("");
         s = FEAT_PATTERN.matcher(s).replaceAll("");
+        s = TRAILING_NOISE.matcher(s).replaceAll("");
         int amp = s.indexOf(" & ");
         if (amp > 0) {
             s = s.substring(0, amp);

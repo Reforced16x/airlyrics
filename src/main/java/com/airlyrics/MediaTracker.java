@@ -41,6 +41,7 @@ public class MediaTracker {
     public static volatile boolean hasMedia = false;
 
     private static volatile String lastTrackKey = "";
+    private static volatile long lastFetchedDurationMs = 0L;
     private static volatile String lastActivePlayer = "";
     private static volatile boolean running = false;
 
@@ -153,6 +154,7 @@ public class MediaTracker {
             syntheticAnchorMs = 0L;
             if (!lastTrackKey.isEmpty()) {
                 lastTrackKey = "";
+                lastFetchedDurationMs = 0L;
                 LyricsFetcher.clearLyrics();
                 CoverColorExtractor.clear();
             }
@@ -177,11 +179,16 @@ public class MediaTracker {
         String newKey = snap.artist + "\u0000" + snap.title;
         if (!newKey.equals(lastTrackKey)) {
             lastTrackKey = newKey;
+            lastFetchedDurationMs = snap.durationMs;
             lastSeenRawPosTicks = -1L;
             lastSeenFiletime = -1L;
             syntheticAnchorMs = now;
             LyricsFetcher.onTrackChanged(snap.title, snap.artist, snap.durationMs);
             CoverColorExtractor.onTrackChanged(snap.title, snap.artist, snap.album, snap.thumbnailBytes);
+        } else if (lastFetchedDurationMs == 0L && snap.durationMs > 0L
+                && LyricsFetcher.currentLyrics.isEmpty() && !LyricsFetcher.isFetching) {
+            lastFetchedDurationMs = snap.durationMs;
+            LyricsFetcher.onTrackChanged(snap.title, snap.artist, snap.durationMs);
         }
     }
 

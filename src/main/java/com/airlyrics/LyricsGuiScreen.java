@@ -273,8 +273,8 @@ public class LyricsGuiScreen extends Screen {
         String trackLine = MediaTracker.hasMedia
                 ? (MediaTracker.currentArtist + " - " + MediaTracker.currentTitle)
                 : "No active media detected";
-        String offsetInfo = String.format("Sync Offset: %+dms  |  Font: %s",
-                LyricsConfig.syncOffsetMs, LyricsConfig.getFontOptionName());
+        String offsetInfo = String.format("Sync: %+dms | Font: %s | %s",
+                LyricsConfig.syncOffsetMs, LyricsConfig.getFontOptionName(), LyricsFetcher.statusMessage);
         drawCenteredString(this.textRenderer, trackLine, this.width / 2, top + 12, 0xCCCCCC);
         super.render(mouseX, mouseY, tickDelta);
         int infoY = Math.min(this.height - 10, initTop + 206);
